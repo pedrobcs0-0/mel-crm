@@ -34,6 +34,21 @@ export const appointmentStatus = pgEnum("appointment_status", [
 
 export const usageStatus = pgEnum("usage_status", ["ok", "erro", "bloqueado"]);
 
+/** Estratégia comercial da conversa. A e B são experimentos SÓ de laboratório (contatos de teste). */
+export const salesStrategy = pgEnum("sales_strategy", ["padrao", "A", "B"]);
+
+/** Política de divulgação de um valor da tabela. Conhecer um preço não autoriza divulgá-lo. */
+export const pricePolicy = pgEnum("price_policy", [
+  "divulgacao_direta", // pode informar o valor quando perguntarem (ex.: primeira consulta)
+  "referencia_autorizada", // pode informar como referência, deixando claro que depende da avaliação
+  "uso_interno", // a IA não conhece nem informa; orçamento só após avaliação
+  "confirmar_com_mel", // nem a referência: a equipe confirma com a Mel antes
+]);
+
+export const attendanceStatus = pgEnum("attendance_status", ["compareceu", "faltou", "desmarcou"]);
+
+export const treatmentStatus = pgEnum("treatment_status", ["sem_plano", "proposto", "aceito", "aceito_parcial", "recusado"]);
+
 export const contacts = pgTable("contacts", {
   id: uuid("id").primaryKey().defaultRandom(),
   name: text("name"),
@@ -44,6 +59,11 @@ export const contacts = pgTable("contacts", {
   isTest: boolean("is_test").notNull().default(true),
   /** Memória: resumo do que já sabemos sobre a necessidade do paciente (mantido pela IA). */
   summary: text("summary"),
+  /** Resultado comercial real, preenchido pela equipe. */
+  treatmentStatus: treatmentStatus("treatment_status"),
+  treatmentProposedBrl: numeric("treatment_proposed_brl", { precision: 10, scale: 2, mode: "number" }),
+  /** Satisfação de 1 a 5 (registrada pela equipe ou pelo paciente simulado no laboratório). */
+  satisfaction: integer("satisfaction"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -60,6 +80,12 @@ export const conversations = pgTable(
     needsHumanReason: text("needs_human_reason"),
     /** Trava simples para não haver duas respostas da IA ao mesmo tempo. */
     aiBusyUntil: timestamp("ai_busy_until", { withTimezone: true }),
+    /** Estratégia comercial. Fora do laboratório (contato real) é sempre "padrao". */
+    strategy: salesStrategy("strategy").notNull().default("padrao"),
+    /** Categoria do procedimento procurado (atualizada pela análise da IA). */
+    procedureInterest: text("procedure_interest"),
+    /** Em qual mensagem do paciente ele perguntou de valor pela primeira vez (1 = primeira). */
+    priceAskedTurn: integer("price_asked_turn"),
     lastMessageAt: timestamp("last_message_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -93,6 +119,9 @@ export const appointmentRequests = pgTable("appointment_requests", {
   notes: text("notes"),
   urgent: boolean("urgent").notNull().default(false),
   status: appointmentStatus("status").notNull().default("pendente"),
+  /** O valor da primeira consulta já tinha sido informado quando o pedido foi registrado? */
+  consultPriceInformed: boolean("consult_price_informed").notNull().default(false),
+  attendance: attendanceStatus("attendance"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -191,6 +220,63 @@ export const behaviorProposals = pgTable("behavior_proposals", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** Tabela interna de valores (fonte: guia interno da secretaria). */
+export const priceItems = pgTable("price_items", {
+  key: text("key").primaryKey(),
+  name: text("name").notNull(),
+  /** Categoria usada nas métricas (procedimento procurado). */
+  category: text("category").notNull(),
+  /** Null = valor ainda não cadastrado (valores internos ficam só no banco, nunca no código). */
+  valueBrl: numeric("value_brl", { precision: 10, scale: 2, mode: "number" }),
+  unit: text("unit"),
+  policy: pricePolicy("policy").notNull(),
+  /** Como orientar o paciente (texto do guia). */
+  guidance: text("guidance").notNull(),
+  active: boolean("active").notNull().default(true),
+  sortOrder: integer("sort_order").notNull().default(0),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Cada vez que um valor foi informado ao paciente: o "momento" do preço na conversa. */
+export const priceDisclosures = pgTable(
+  "price_disclosures",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id),
+    messageId: uuid("message_id").references(() => messages.id),
+    itemKey: text("item_key").notNull(),
+    amountBrl: numeric("amount_brl", { precision: 10, scale: 2, mode: "number" }).notNull(),
+    /** Número da mensagem do paciente que antecedeu a informação (1 = primeira). */
+    patientTurn: integer("patient_turn").notNull(),
+    patientAsked: boolean("patient_asked").notNull(),
+    /** A IA já entendia a necessidade quando o valor foi informado? (null quando a equipe informou) */
+    needUnderstood: boolean("need_understood"),
+    stage: text("stage"),
+    strategy: salesStrategy("strategy").notNull(),
+    sentBy: messageSender("sent_by").notNull().default("ia"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("price_disclosures_conv_idx").on(t.conversationId)],
+);
+
+/** Receita efetivamente recebida, lançada pela equipe. */
+export const revenueEntries = pgTable(
+  "revenue_entries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contactId: uuid("contact_id")
+      .notNull()
+      .references(() => contacts.id),
+    amountBrl: numeric("amount_brl", { precision: 10, scale: 2, mode: "number" }).notNull(),
+    description: text("description"),
+    receivedOn: text("received_on").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("revenue_contact_idx").on(t.contactId)],
+);
+
 export interface ProposalChange {
   secao: string;
   justificativa: string;
@@ -212,3 +298,8 @@ export type Settings = typeof settings.$inferSelect;
 export type CrmEvent = typeof crmEvents.$inferSelect;
 export type ResponseFeedback = typeof responseFeedback.$inferSelect;
 export type BehaviorProposal = typeof behaviorProposals.$inferSelect;
+export type PriceItem = typeof priceItems.$inferSelect;
+export type PriceDisclosure = typeof priceDisclosures.$inferSelect;
+export type RevenueEntry = typeof revenueEntries.$inferSelect;
+export type SalesStrategy = (typeof salesStrategy.enumValues)[number];
+export type PricePolicy = (typeof pricePolicy.enumValues)[number];

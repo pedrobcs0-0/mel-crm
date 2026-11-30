@@ -15,6 +15,13 @@
       "when": 1795734025142,
       "tag": "0001_comportamento",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796003947603,
+      "tag": "0002_comercial",
+      "breakpoints": true
     }
   ]
 }

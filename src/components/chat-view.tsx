@@ -7,6 +7,9 @@ import { ArrowLeft, Bot, Brain, CalendarClock, Flag, Info, SendHorizontal, UserR
 import clsx from "clsx";
 import type { ConversationDetail } from "@/lib/data";
 import { EVIDENCE_LABEL, formatDateTime, formatTime, initials, ORIGIN_LABEL, usd } from "@/lib/format";
+import { STRATEGY_LABEL } from "@/lib/attendant/behavior/strategies";
+import { CATEGORY_LABEL, type ProcedureCategory } from "@/lib/comercial/catalogo";
+import { ATTENDANCE_LABEL, OutcomePanel, PriceMoments } from "./commercial-panel";
 
 type Mode = "paciente" | "humano";
 type Msg = ConversationDetail["messages"][number];
@@ -87,13 +90,17 @@ export function ChatView({ initial }: { initial: ConversationDetail }) {
     setBusy(false);
   }
 
-  async function setRequestStatus(id: string, status: "confirmada" | "recusada" | "pendente") {
+  async function updateRequest(id: string, change: { status?: "confirmada" | "recusada" | "pendente"; attendance?: "compareceu" | "faltou" | "desmarcou" | null }) {
     const res = await fetch(`/api/appointments/${id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ status }),
+      body: JSON.stringify(change),
     });
-    if (res.ok) setDetail((d) => ({ ...d, requests: d.requests.map((r) => (r.id === id ? { ...r, status } : r)) }));
+    if (res.ok)
+      setDetail((d) => ({
+        ...d,
+        requests: d.requests.map((r) => (r.id === id ? { ...r, ...change, attendance: change.status && change.status !== "confirmada" ? null : (change.attendance ?? r.attendance) } : r)),
+      }));
   }
 
   const messages = pending ? [...detail.messages, pending] : detail.messages;
@@ -246,7 +253,7 @@ export function ChatView({ initial }: { initial: ConversationDetail }) {
 
       {/* Painel de detalhes: fixo no desktop largo, gaveta no resto */}
       <aside className="hidden w-80 shrink-0 overflow-y-auto border-l border-zinc-200 bg-white xl:block">
-        <Details detail={detail} onStatus={setRequestStatus} />
+        <Details detail={detail} onRequest={updateRequest} setDetail={setDetail} />
       </aside>
       {rating && (
         <FeedbackDialog
@@ -267,7 +274,7 @@ export function ChatView({ initial }: { initial: ConversationDetail }) {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <Details detail={detail} onStatus={setRequestStatus} />
+            <Details detail={detail} onRequest={updateRequest} setDetail={setDetail} />
           </div>
         </div>
       )}
@@ -298,6 +305,12 @@ function Analysis({ meta }: { meta: NonNullable<Msg["meta"]> }) {
         <b className="font-medium text-zinc-700">Momento:</b> {MOMENTO[String(a.momento)] ?? String(a.momento)} · <b className="font-medium text-zinc-700">Perfil:</b>{" "}
         {String(a.perfil ?? "").replaceAll("_", " ")} · <b className="font-medium text-zinc-700">Urgência:</b> {String(a.urgencia)}
       </p>
+      {a.procedimento_procurado !== undefined && (
+        <p>
+          <b className="font-medium text-zinc-700">Procura:</b> {CATEGORY_LABEL[String(a.procedimento_procurado) as ProcedureCategory] ?? String(a.procedimento_procurado)} ·{" "}
+          <b className="font-medium text-zinc-700">Necessidade entendida:</b> {a.necessidade_compreendida ? "sim" : "ainda não"}
+        </p>
+      )}
       {a.objecao_ou_duvida && (
         <p>
           <b className="font-medium text-zinc-700">Dúvida/objeção:</b> {String(a.objecao_ou_duvida)}
@@ -449,13 +462,17 @@ function FeedbackDialog({ message, onClose, onSaved }: { message: Msg; onClose: 
 
 function Details({
   detail,
-  onStatus,
+  onRequest,
+  setDetail,
 }: {
   detail: ConversationDetail;
-  onStatus: (id: string, s: "confirmada" | "recusada" | "pendente") => void;
+  onRequest: (id: string, change: { status?: "confirmada" | "recusada" | "pendente"; attendance?: "compareceu" | "faltou" | "desmarcou" | null }) => void;
+  setDetail: (fn: (d: ConversationDetail) => ConversationDetail) => void;
 }) {
   const { contact, requests } = detail;
   const ev = EVIDENCE_LABEL[contact.originEvidence];
+  const onStatus = (id: string, status: "confirmada" | "recusada" | "pendente") => onRequest(id, { status });
+  const strategy = contact.isTest ? detail.conversation.strategy : "padrao";
   return (
     <div className="space-y-6 p-5">
       <section>
@@ -474,6 +491,16 @@ function Details({
             {contact.originDetail && <dd className="mt-1 text-xs text-zinc-500">{contact.originDetail}</dd>}
             <dd className="mt-1 text-xs text-zinc-400">{ev.hint}</dd>
           </div>
+          {strategy !== "padrao" && (
+            <div>
+              <dt className="text-zinc-500">Estratégia (laboratório)</dt>
+              <dd className="mt-1">
+                <span title={STRATEGY_LABEL[strategy].hint} className="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200">
+                  {STRATEGY_LABEL[strategy].label}
+                </span>
+              </dd>
+            </div>
+          )}
         </dl>
       </section>
 
@@ -493,6 +520,9 @@ function Details({
                 {r.patientName && <p className="text-zinc-600">Paciente: {r.patientName}</p>}
                 <p className="text-zinc-600">Preferência: {r.preferredPeriod ?? "—"}</p>
                 {r.notes && <p className="mt-1 text-zinc-500">{r.notes}</p>}
+                {!r.consultPriceInformed && !r.urgent && r.status === "pendente" && (
+                  <p className="mt-1 text-xs text-amber-700">O valor da consulta ainda não foi informado ao paciente. Informe antes de confirmar.</p>
+                )}
                 <p className="mt-1 text-xs text-zinc-400">Pedido em {formatDateTime(r.createdAt)}</p>
                 <div className="mt-2 flex items-center gap-2">
                   {r.status === "pendente" ? (
@@ -515,6 +545,25 @@ function Details({
                     </>
                   )}
                 </div>
+                {r.status === "confirmada" && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Comparecimento">
+                    <span className="text-xs text-zinc-500">Comparecimento:</span>
+                    {(["compareceu", "faltou", "desmarcou"] as const).map((a) => (
+                      <button
+                        key={a}
+                        role="radio"
+                        aria-checked={r.attendance === a}
+                        onClick={() => onRequest(r.id, { attendance: r.attendance === a ? null : a })}
+                        className={clsx(
+                          "rounded-full px-2 py-0.5 text-xs font-medium ring-1 transition",
+                          r.attendance === a ? (a === "compareceu" ? "bg-teal-700 text-white ring-teal-700" : "bg-zinc-700 text-white ring-zinc-700") : "text-zinc-600 ring-zinc-200 hover:bg-zinc-50",
+                        )}
+                      >
+                        {ATTENDANCE_LABEL[a]}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -525,6 +574,8 @@ function Details({
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">O que já sabemos</h3>
         <p className="text-sm text-zinc-700">{contact.summary ?? "Nada registrado ainda."}</p>
       </section>
+
+      <PriceMoments detail={detail} />
 
       {detail.events.length > 0 && (
         <section>
@@ -542,6 +593,8 @@ function Details({
           </ul>
         </section>
       )}
+
+      <OutcomePanel key={contact.id} detail={detail} setDetail={setDetail} />
 
       <section>
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">Custo de IA nesta conversa</h3>

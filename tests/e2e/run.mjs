@@ -72,6 +72,7 @@ async function flow(label, contextOptions) {
     await page.getByRole("button", { name: "Nova" }).click();
     await page.fill("#nc-name", `Juliana ${label}`);
     await page.selectOption("#nc-origin", "anuncio_instagram");
+    await page.selectOption("#nc-strategy", "A");
     await page.getByRole("button", { name: "Começar conversa" }).click();
     await page.waitForURL(/\/conversas\/[0-9a-f-]{36}/);
   });
@@ -79,6 +80,11 @@ async function flow(label, contextOptions) {
     await page.getByLabel("Mensagem").fill("Oi, boa tarde!");
     await page.getByLabel("Enviar").click();
     await page.getByRole("log").getByText("resposta simulada").first().waitFor();
+  });
+  await step("paciente pergunta valor e recebe só a referência autorizada", async () => {
+    await page.getByLabel("Mensagem").fill("quanto custa a limpeza?");
+    await page.getByLabel("Enviar").click();
+    await page.getByRole("log").getByText("valor de referência de R$ 290").first().waitFor();
   });
   await step("pedido de agendamento vira solicitação pendente", async () => {
     await page.getByLabel("Mensagem").fill("Quero agendar uma avaliação");
@@ -88,6 +94,24 @@ async function flow(label, contextOptions) {
     if (panelOpen) await page.getByLabel("Detalhes do contato").click();
     await page.getByRole("button", { name: "Marcar como agendado" }).last().waitFor();
     await page.getByText("Confirmada", { exact: true }).last().waitFor(); // evidência da origem
+  });
+  await step("painel mostra estratégia e momento dos valores", async () => {
+    await page.getByText("A: referência quando pedirem").last().waitFor();
+    await page.getByText("Profilaxia / limpeza · R$ 290").last().waitFor();
+    await page.getByText("Primeira consulta · R$ 200").last().waitFor();
+    await page.getByText("na 2ª mensagem").last().waitFor();
+  });
+  await step("equipe registra agendado, comparecimento, satisfação e receita", async () => {
+    await page.getByRole("button", { name: "Marcar como agendado" }).last().click();
+    await page.getByRole("radio", { name: "Compareceu" }).last().click();
+    await page.getByRole("radio", { name: "Compareceu", checked: true }).last().waitFor();
+    await page.getByRole("radio", { name: "5", exact: true }).last().click();
+    await page.getByRole("radio", { name: "5", checked: true }).last().waitFor();
+    await page.getByLabel("Tratamento", { exact: true }).last().selectOption("aceito");
+    await page.getByLabel("Valor recebido (R$)").last().fill("200");
+    await page.getByLabel("Descrição").last().fill("Primeira consulta");
+    await page.getByRole("button", { name: "Lançar receita" }).last().click();
+    await page.getByText("Receita recebida R$ 200").last().waitFor();
   });
   await page.screenshot({ path: `${SHOTS}/${label}-2-conversa.png` });
   if (await page.getByLabel("Fechar").isVisible()) await page.getByLabel("Fechar").click();
@@ -141,6 +165,31 @@ async function flow(label, contextOptions) {
     await page.getByText("Transparência").waitFor();
   });
   await page.screenshot({ path: `${SHOTS}/${label}-5-ajustes.png`, fullPage: true });
+
+  await step("ajustes: tabela de valores com política de divulgação", async () => {
+    await page.getByRole("tab", { name: "Tabela de valores" }).click();
+    await page.getByText("Divulgação direta").first().waitFor();
+    await page.getByRole("button", { name: /Botox/ }).click();
+    await page.getByLabel("Política de divulgação").waitFor();
+    assert.equal(await page.getByLabel("Política de divulgação").inputValue(), "confirmar_com_mel");
+  });
+  await page.screenshot({ path: `${SHOTS}/${label}-6-valores.png`, fullPage: true });
+
+  await step("resultados: comparação de estratégias no laboratório", async () => {
+    await page.goto(`${BASE}/resultados?base=lab`);
+    await page.getByText("Comparação de estratégias (laboratório)").waitFor();
+    await page.getByRole("columnheader", { name: "A: referência quando pedirem" }).waitFor();
+    await page.getByText("Por origem do contato").waitFor();
+    await page.getByText("Receita recebida").first().waitFor();
+    await page.goto(`${BASE}/resultados?base=real`);
+    await page.getByText("Ainda não há pacientes reais").waitFor();
+    await page.goto(`${BASE}/resultados?base=lab`);
+  });
+  await page.screenshot({ path: `${SHOTS}/${label}-7-resultados.png`, fullPage: true });
+  await step("sem rolagem horizontal em Resultados", async () => {
+    const w = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(w <= 0, `excesso horizontal de ${w}px`);
+  });
 
   await step("tela de consumo mostra gastos e salva limites", async () => {
     await page.goto(`${BASE}/consumo`);

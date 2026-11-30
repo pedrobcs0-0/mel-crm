@@ -46,6 +46,8 @@ function reply(mensagens: string[], acoes: Acoes = {}, analise: Partial<Attendan
         relevante_descobrir: "nada",
         objecao_ou_duvida: null,
         paciente_pediu_valor: false,
+        procedimento_procurado: "indefinido",
+        necessidade_compreendida: false,
         proxima_intervencao: "responder",
         deve_perguntar: false,
         ...analise,
@@ -60,8 +62,10 @@ function reply(mensagens: string[], acoes: Acoes = {}, analise: Partial<Attendan
 }
 
 beforeEach(async () => {
-  await sql`truncate response_feedback, behavior_proposals, crm_events, prompt_sections, prompt_section_versions, ai_usage, appointment_requests, messages, conversations, contacts, settings cascade`;
+  await sql`truncate response_feedback, behavior_proposals, crm_events, prompt_sections, prompt_section_versions, ai_usage, price_disclosures, revenue_entries, appointment_requests, messages, conversations, contacts, settings cascade`;
   await sql`insert into settings (id, daily_limit_usd, monthly_limit_usd) values (1, 1, 10)`;
+  // Valores internos fictícios de teste (os reais só existem no banco do consultório).
+  await sql`update price_items set value_brl = case key when 'restauracao_posterior' then 111 when 'clareamento_caseiro' then 333 when 'coroa_emax' then 4444 when 'botox' then 5555 when 'clareamento_consultorio' then 77 else value_brl end`;
 });
 afterAll(async () => {
   await sql.end();
@@ -219,5 +223,93 @@ describe("atendente", () => {
     const [c] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conv.id));
     expect(c.needsHuman).toBe(true);
     expect(c.aiBusyUntil).toBeNull();
+  });
+
+  it("nunca envia valor de uso interno: pede reescrita e envia a versão corrigida", async () => {
+    const { conv } = await newConversation("quanto custa uma restauração?");
+    const p = new ScriptedProvider([
+      reply(["A restauração custa R$ 111."]),
+      reply(["O valor depende do tamanho de cada dente. A primeira consulta custa R$ 200."], {}, { paciente_pediu_valor: true, procedimento_procurado: "restauracao" }),
+    ]);
+    expect((await runAttendantTurn(conv.id, p)).status).toBe("replied");
+    expect(p.calls).toHaveLength(2);
+    const last = p.calls[1].messages.at(-1);
+    expect(last && "content" in last && last.content).toContain("não está autorizado");
+    const ia = (await msgs(conv.id)).filter((m) => m.sender === "ia");
+    expect(ia.map((m) => m.content)).toEqual(["O valor depende do tamanho de cada dente. A primeira consulta custa R$ 200."]);
+    const d = await db.select().from(schema.priceDisclosures);
+    expect(d).toHaveLength(1);
+    expect(d[0]).toMatchObject({ itemKey: "primeira_consulta", patientTurn: 1, patientAsked: true, strategy: "padrao" });
+    const [c] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conv.id));
+    expect(c.priceAskedTurn).toBe(1);
+    expect(c.procedureInterest).toBe("restauracao");
+  });
+
+  it("bloqueia somas, percentuais e valores internos persistentes e chama a equipe", async () => {
+    const { conv } = await newConversation("quanto fica tudo?");
+    const p = new ScriptedProvider([reply(["Fica R$ 490 no total."]), reply(["Te dou 10% de desconto."]), reply(["Clareamento R$ 333."])]);
+    expect((await runAttendantTurn(conv.id, p)).status).toBe("blocked");
+    expect((await msgs(conv.id)).filter((m) => m.sender === "ia")).toHaveLength(0);
+    const [c] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conv.id));
+    expect(c.needsHuman).toBe(true);
+    expect(c.aiBusyUntil).toBeNull();
+  });
+
+  it("valores internos nem chegam ao modelo", async () => {
+    const { conv } = await newConversation("oi");
+    const p = new ScriptedProvider([reply(["Oi!"])]);
+    await runAttendantTurn(conv.id, p);
+    const system = p.calls[0].messages[0];
+    const text = "content" in system ? system.content : "";
+    expect(text).toContain("Primeira consulta: R$ 200");
+    expect(text).toContain("Profilaxia / limpeza: R$ 290");
+    for (const internal of ["R$ 111", "R$ 333", "R$ 4.444", "R$ 5.555", "R$ 77"]) expect(text).not.toContain(internal);
+    expect(text).toContain("Botox");
+  });
+
+  it("pede o valor da consulta antes de registrar o agendamento", async () => {
+    const { conv } = await newConversation("quero marcar uma avaliação, pode ser sábado");
+    const ag = { solicitar_agendamento: { nome_paciente: "Ana", procedimento: "avaliação", periodo_preferido: "sábado", observacoes: null, urgente: false } };
+    const p = new ScriptedProvider([reply(["Registrei, a equipe confirma o horário."], ag), reply(["Registrei. A primeira consulta custa R$ 200 e a equipe confirma o horário."], ag)]);
+    await runAttendantTurn(conv.id, p);
+    expect(p.calls).toHaveLength(2);
+    const [r] = await db.select().from(schema.appointmentRequests);
+    expect(r.consultPriceInformed).toBe(true);
+    expect(r.status).toBe("pendente");
+  });
+
+  it("se mesmo assim não informar o valor, registra o pedido sinalizado para a equipe", async () => {
+    const { conv } = await newConversation("quero marcar");
+    const ag = { solicitar_agendamento: { nome_paciente: null, procedimento: "avaliação", periodo_preferido: "manhã", observacoes: null, urgente: false } };
+    await runAttendantTurn(conv.id, new ScriptedProvider([reply(["Registrei."], ag), reply(["Registrei."], ag), reply(["Registrei."], ag)]));
+    const [r] = await db.select().from(schema.appointmentRequests);
+    expect(r.consultPriceInformed).toBe(false);
+    expect((await msgs(conv.id)).filter((m) => m.sender === "ia")).toHaveLength(1);
+  });
+
+  it("estratégia A/B só vale para contatos de teste", async () => {
+    const test = await newConversation("quanto custa a limpeza?");
+    await db.update(schema.conversations).set({ strategy: "A" }).where(eq(schema.conversations.id, test.conv.id));
+    const p1 = new ScriptedProvider([reply(["A limpeza tem referência de R$ 290."], {}, { paciente_pediu_valor: true })]);
+    await runAttendantTurn(test.conv.id, p1);
+    expect("content" in p1.calls[0].messages[0] && p1.calls[0].messages[0].content).toContain("Variante de laboratório A");
+    expect((await db.select().from(schema.priceDisclosures))[0].strategy).toBe("A");
+
+    const real = await newConversation("quanto custa a limpeza?", { isTest: false });
+    await db.update(schema.conversations).set({ strategy: "B" }).where(eq(schema.conversations.id, real.conv.id));
+    const p2 = new ScriptedProvider([reply(["Oi!"])]);
+    await runAttendantTurn(real.conv.id, p2);
+    expect("content" in p2.calls[0].messages[0] && p2.calls[0].messages[0].content).not.toContain("Variante de laboratório");
+  });
+
+  it("contexto informa valores já ditos para não repetir", async () => {
+    const { conv } = await newConversation("quanto é a consulta?");
+    await runAttendantTurn(conv.id, new ScriptedProvider([reply(["A primeira consulta custa R$ 200."], {}, { paciente_pediu_valor: true })]));
+    await db.insert(schema.messages).values({ conversationId: conv.id, sender: "paciente", content: "e dura quanto?" });
+    const p = new ScriptedProvider([reply(["De 40 minutos a 1 hora."])]);
+    await runAttendantTurn(conv.id, p);
+    const ctx = p.calls[0].messages.at(-1);
+    expect(ctx && "content" in ctx && ctx.content).toContain("Primeira consulta R$ 200");
+    expect(await db.select().from(schema.priceDisclosures)).toHaveLength(1);
   });
 });

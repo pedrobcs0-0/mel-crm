@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PROCEDURE_CATEGORIES } from "../comercial/catalogo";
 
 /** Contrato de saída estruturada: análise interna + mensagens + ações de CRM, numa única chamada. */
 const nullable = (schema: Record<string, unknown>) => ({ anyOf: [schema, { type: "null" }] });
@@ -19,7 +20,7 @@ export const RESPONSE_JSON_SCHEMA = {
     analise: {
       type: "object",
       additionalProperties: false,
-      required: ["intencao", "momento", "perfil", "urgencia", "ja_sabemos", "relevante_descobrir", "objecao_ou_duvida", "paciente_pediu_valor", "proxima_intervencao", "deve_perguntar"],
+      required: ["intencao", "momento", "perfil", "urgencia", "ja_sabemos", "relevante_descobrir", "objecao_ou_duvida", "paciente_pediu_valor", "procedimento_procurado", "necessidade_compreendida", "proxima_intervencao", "deve_perguntar"],
       properties: {
         intencao: { ...str, description: "O que o paciente quer agora, em poucas palavras" },
         momento: { type: "string", enum: MOMENTOS },
@@ -29,6 +30,8 @@ export const RESPONSE_JSON_SCHEMA = {
         relevante_descobrir: { ...str, description: "O que ainda vale entender, se algo; ou 'nada'" },
         objecao_ou_duvida: { ...nstr, description: "Objeção ou dúvida presente, se houver" },
         paciente_pediu_valor: { type: "boolean", description: "O paciente perguntou sobre valor/preço/pagamento nesta conversa?" },
+        procedimento_procurado: { type: "string", enum: PROCEDURE_CATEGORIES, description: "Categoria do que a pessoa procura; 'indefinido' se ainda não deu para saber" },
+        necessidade_compreendida: { type: "boolean", description: "Você já entende o que a pessoa precisa e o que motiva a procura?" },
         proxima_intervencao: { ...str, description: "A intervenção mais útil agora e por quê" },
         deve_perguntar: { type: "boolean", description: "Se uma pergunta ajuda agora ou se é melhor só responder" },
       },
@@ -84,6 +87,8 @@ export const AttendantResponse = z.object({
     relevante_descobrir: t(500),
     objecao_ou_duvida: nt(500),
     paciente_pediu_valor: z.boolean(),
+    procedimento_procurado: z.enum(PROCEDURE_CATEGORIES),
+    necessidade_compreendida: z.boolean(),
     proxima_intervencao: t(500),
     deve_perguntar: z.boolean(),
   }),

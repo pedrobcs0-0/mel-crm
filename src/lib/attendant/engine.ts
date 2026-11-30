@@ -1,11 +1,14 @@
 import { and, asc, desc, eq, isNull, lt, or, sql as dsql } from "drizzle-orm";
 import { db, schema } from "@/db";
-import type { MessageMeta } from "@/db/schema";
+import type { MessageMeta, PriceItem } from "@/db/schema";
 import { getProvider } from "../ai";
 import { costUsd, estimateTokens, worstCaseCostUsd } from "../ai/pricing";
 import type { AIProvider, ChatMessage, ChatResponse } from "../ai/types";
+import { patientTurnCount, recordDisclosures } from "../comercial/registro";
+import { checkPrices, loadPriceItems } from "../comercial/tabela";
 import { evaluateBudget, getSettings, getSpend } from "../usage/budget";
 import { loadSections } from "./behavior/sections";
+import { effectiveStrategy } from "./behavior/strategies";
 import { buildContextMessage, buildSystemPrompt } from "./prompt";
 import { AttendantResponse, polishMessage, RESPONSE_JSON_SCHEMA } from "./response";
 
@@ -68,12 +71,17 @@ async function loadState(conversationId: string) {
     else if (m.sender === "humano") history.push({ role: "assistant", content: `[Mensagem enviada por uma pessoa da equipe] ${m.content}` });
   }
   const last = rows.filter((m) => m.sender !== "sistema").at(-1);
-  const [requests, events] = await Promise.all([
+  const [requests, events, disclosures, patientTurn] = await Promise.all([
     db.select().from(schema.appointmentRequests).where(eq(schema.appointmentRequests.conversationId, conversationId)).orderBy(asc(schema.appointmentRequests.createdAt)),
     db.select().from(schema.crmEvents).where(eq(schema.crmEvents.contactId, row.contact.id)).orderBy(asc(schema.crmEvents.createdAt)).limit(20),
+    db.select().from(schema.priceDisclosures).where(eq(schema.priceDisclosures.conversationId, conversationId)).orderBy(asc(schema.priceDisclosures.createdAt)),
+    patientTurnCount(conversationId),
   ]);
   return {
     ...row,
+    strategy: effectiveStrategy(row.conversation.strategy, row.contact.isTest),
+    disclosures,
+    patientTurn,
     history,
     requests,
     events,
@@ -84,7 +92,7 @@ async function loadState(conversationId: string) {
 type State = Awaited<ReturnType<typeof loadState>>;
 
 /** Aplica as ações de CRM. Retorna descrições curtas para mostrar no laboratório. */
-async function applyActions(state: State, r: AttendantResponse): Promise<string[]> {
+async function applyActions(state: State, r: AttendantResponse, consultPriceInformed: boolean): Promise<string[]> {
   const done: string[] = [];
   const { contact, conversation } = state;
   const a = r.acoes;
@@ -112,6 +120,7 @@ async function applyActions(state: State, r: AttendantResponse): Promise<string[
       preferredPeriod: ag.periodo_preferido,
       notes: ag.observacoes || null,
       urgent: ag.urgente,
+      consultPriceInformed,
     };
     const pending = state.requests.find((x) => x.status === "pendente");
     if (pending) {
@@ -143,6 +152,13 @@ async function applyActions(state: State, r: AttendantResponse): Promise<string[
     done.push("pendência para a equipe");
   }
 
+  // Métricas: procedimento procurado e momento em que o paciente perguntou de valor.
+  const convUpdate: Partial<typeof schema.conversations.$inferInsert> = {};
+  if (r.analise.procedimento_procurado !== "indefinido" && r.analise.procedimento_procurado !== conversation.procedureInterest)
+    convUpdate.procedureInterest = r.analise.procedimento_procurado;
+  if (r.analise.paciente_pediu_valor && conversation.priceAskedTurn == null) convUpdate.priceAskedTurn = state.patientTurn;
+  if (Object.keys(convUpdate).length) await db.update(schema.conversations).set(convUpdate).where(eq(schema.conversations.id, conversation.id));
+
   const urg = r.analise.urgencia;
   if ((urg === "urgente" || urg === "grave") && !state.conversation.needsHuman) {
     await flagHuman(conversation.id, urg === "grave" ? "Possível urgência GRAVE: verificar agora" : "Possível urgência: verificar encaixe");
@@ -154,6 +170,21 @@ async function applyActions(state: State, r: AttendantResponse): Promise<string[
 async function transfer(conversationId: string, motivo: string) {
   await db.update(schema.conversations).set({ aiEnabled: false, needsHuman: true, needsHumanReason: motivo }).where(eq(schema.conversations.id, conversationId));
   await addMessage(conversationId, "sistema", `Conversa transferida para a equipe: ${motivo}. IA desativada nesta conversa.`);
+}
+
+/**
+ * Revisão determinística antes de enviar. "blocking" nunca é enviado (valor/percentual não autorizado);
+ * "soft" pede uma reescrita se ainda houver tentativa (ex.: registrar consulta sem informar o valor).
+ */
+export function reviewResponse(state: Pick<State, "disclosures">, r: AttendantResponse, texts: string[], prices: PriceItem[]) {
+  const { blocking, disclosed } = checkPrices(texts, prices);
+  const soft: string[] = [];
+  const consultInformed = state.disclosures.some((d) => d.itemKey === "primeira_consulta") || disclosed.some((i) => i.key === "primeira_consulta");
+  const routine = r.analise.urgencia === "nenhuma" || r.analise.urgencia === "possivel";
+  if (r.acoes.solicitar_agendamento && !consultInformed && routine && r.analise.perfil !== "paciente_antigo" && texts.length) {
+    soft.push("você registrou um pedido de primeira consulta sem que o valor da consulta tenha sido informado ao paciente; informe o valor de forma simples nesta resposta");
+  }
+  return { blocking, soft, consultInformed };
 }
 
 function parse(res: ChatResponse): AttendantResponse | null {
@@ -179,15 +210,19 @@ export async function runAttendantTurn(conversationId: string, provider: AIProvi
   if (!(await claim(conversationId))) return { status: "skipped", reason: "IA desativada ou já respondendo." };
 
   try {
-    const system = buildSystemPrompt(await loadSections());
+    const [sections, prices] = await Promise.all([loadSections(), loadPriceItems()]);
     let state = await loadState(conversationId);
     if (!state.lastPatientMessageId) return { status: "skipped", reason: "Nada novo do paciente." };
+    let system = buildSystemPrompt(sections, prices, state.strategy);
+    /** Revisão automática: resposta anterior + o que precisa ser corrigido (vai para a próxima tentativa). */
+    let review: ChatMessage[] = [];
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const convo: ChatMessage[] = [
         { role: "system", content: system },
         ...state.history,
-        { role: "system", content: buildContextMessage(state) },
+        { role: "system", content: buildContextMessage({ ...state, prices }) },
+        ...review,
       ];
 
       const inputEstimate = estimateTokens(convo.map((m) => ("content" in m ? m.content : "")).join("\n") + JSON.stringify(RESPONSE_JSON_SCHEMA));
@@ -211,6 +246,8 @@ export async function runAttendantTurn(conversationId: string, provider: AIProvi
       }
 
       const parsed = parse(res);
+      const texts = parsed ? parsed.mensagens.map(polishMessage).filter(Boolean).slice(0, 2) : [];
+      const problems = parsed ? reviewResponse(state, parsed, texts, prices) : null;
       await db.insert(schema.aiUsage).values({
         conversationId,
         provider: provider.name,
@@ -220,22 +257,63 @@ export async function runAttendantTurn(conversationId: string, provider: AIProvi
         outputTokens: res.usage.outputTokens,
         costUsd: costUsd(res.model, res.usage),
         status: parsed ? "ok" : "erro",
-        detail: parsed ? null : "Resposta fora do formato esperado",
+        detail: !parsed ? "Resposta fora do formato esperado" : problems?.blocking.length ? `Revisão: ${problems.blocking.join("; ")}`.slice(0, 500) : null,
       });
-      if (!parsed) continue; // tenta de novo
+      if (!parsed || !problems) continue; // tenta de novo
 
       // Paciente mandou algo novo enquanto a IA pensava: recomeça com o histórico atualizado.
       const fresh = await loadState(conversationId);
       if (!fresh.conversation.aiEnabled) return { status: "skipped", reason: "Equipe assumiu durante a resposta." };
       if (fresh.lastPatientMessageId !== state.lastPatientMessageId && attempt < MAX_ATTEMPTS - 1) {
         state = fresh;
+        system = buildSystemPrompt(sections, prices, state.strategy);
+        review = [];
         continue;
       }
 
-      const actions = await applyActions(state, parsed);
-      const texts = parsed.mensagens.map(polishMessage).filter(Boolean).slice(0, 2);
+      const issues = [...problems.blocking, ...problems.soft];
+      if (issues.length && attempt < MAX_ATTEMPTS - 1) {
+        review = [
+          { role: "assistant", content: res.text },
+          {
+            role: "system",
+            content: `Revisão automática da sua resposta acima (o paciente ainda não a recebeu): ${issues.join("; ")}. Reescreva a resposta completa corrigindo isso, mantendo a naturalidade.`,
+          },
+        ];
+        continue;
+      }
+      if (problems.blocking.length) {
+        // Nunca envia valor não autorizado: a equipe responde.
+        await addMessage(conversationId, "sistema", "A resposta da IA foi bloqueada porque citava um valor ou condição não autorizada. A equipe precisa responder.", {
+          analise: parsed.analise,
+          acoes: [`bloqueado: ${problems.blocking.join("; ")}`],
+        });
+        await flagHuman(conversationId, "Resposta bloqueada: valor ou condição não autorizada");
+        return { status: "blocked", reason: problems.blocking.join("; ") };
+      }
+
+      const consultInformed = problems.consultInformed;
+      const actions = await applyActions(state, parsed, consultInformed);
       const meta: MessageMeta = { analise: parsed.analise, acoes: actions };
-      for (let i = 0; i < texts.length; i++) await addMessage(conversationId, "ia", texts[i], i === 0 ? meta : undefined);
+      const already = new Set(state.disclosures.map((d) => d.itemKey));
+      for (let i = 0; i < texts.length; i++) {
+        const [msg] = await db.insert(schema.messages).values({ conversationId, sender: "ia", content: texts[i], meta: i === 0 ? meta : undefined }).returning({ id: schema.messages.id });
+        await db.update(schema.conversations).set({ lastMessageAt: new Date() }).where(eq(schema.conversations.id, conversationId));
+        const named = await recordDisclosures({
+          conversationId,
+          messageId: msg.id,
+          text: texts[i],
+          sentBy: "ia",
+          items: prices,
+          strategy: state.strategy,
+          patientTurn: state.patientTurn,
+          patientAsked: parsed.analise.paciente_pediu_valor,
+          needUnderstood: parsed.analise.necessidade_compreendida,
+          stage: parsed.analise.momento,
+          alreadyDisclosed: already,
+        });
+        if (named.length) actions.push(`valor informado: ${named.join(", ")}`);
+      }
       if (!texts.length) await addMessage(conversationId, "sistema", "A IA analisou e optou por não responder.", meta);
       if (parsed.acoes.transferir) await transfer(conversationId, parsed.acoes.transferir.motivo);
       return texts.length ? { status: "replied" } : { status: "silent", reason: "Sem resposta necessária" };
