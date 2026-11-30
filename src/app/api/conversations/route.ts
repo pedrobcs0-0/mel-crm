@@ -13,6 +13,8 @@ const ORIGINS = {
 const Body = z.object({
   name: z.string().trim().max(120).optional(),
   simulatedOrigin: z.enum(["desconhecida", "anuncio_instagram", "anuncio_facebook", "link_site"]).default("desconhecida"),
+  /** Estratégia comercial: A/B só existem no laboratório (todo contato criado aqui é de teste). */
+  strategy: z.enum(["padrao", "A", "B"]).default("padrao"),
 });
 
 export async function POST(req: Request) {
@@ -24,6 +26,6 @@ export async function POST(req: Request) {
     .insert(schema.contacts)
     .values({ name: body.name || null, phone, isTest: true, ...ORIGINS[body.simulatedOrigin] })
     .returning();
-  const [conv] = await db.insert(schema.conversations).values({ contactId: contact.id }).returning();
+  const [conv] = await db.insert(schema.conversations).values({ contactId: contact.id, strategy: body.strategy }).returning();
   return NextResponse.json({ id: conv.id });
 }

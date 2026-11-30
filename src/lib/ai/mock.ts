@@ -24,12 +24,16 @@ export class MockProvider implements AIProvider {
         ja_sabemos: "teste",
         relevante_descobrir: "nada",
         objecao_ou_duvida: null,
-        paciente_pediu_valor: false,
+        paciente_pediu_valor: text.includes("quanto"),
+        procedimento_procurado: text.includes("limpeza") ? "limpeza" : wantsBooking ? "primeira_consulta" : "indefinido",
+        necessidade_compreendida: wantsBooking,
         proxima_intervencao: "responder",
         deve_perguntar: false,
       },
       mensagens: wantsBooking
-        ? ["Certo, registrei seu pedido e a equipe vai confirmar o horário com você em breve."]
+        ? ["Certo, registrei seu pedido e a equipe vai confirmar o horário com você em breve. A primeira consulta custa R$ 200."]
+        : text.includes("quanto")
+          ? ["A limpeza tem valor de referência de R$ 290, e a Dra. Mel confirma a indicação na consulta. (resposta simulada)"]
         : text === "ok"
           ? []
           : ["Oi, tudo bem? Sou a assistente virtual da Dra. Mel. (resposta simulada)"],

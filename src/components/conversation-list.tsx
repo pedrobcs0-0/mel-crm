@@ -7,6 +7,8 @@ import { Bot, Plus, UserRound, X } from "lucide-react";
 import clsx from "clsx";
 import type { ConversationListItem } from "@/lib/data";
 import { formatRelative, initials } from "@/lib/format";
+import type { SalesStrategy } from "@/db/schema";
+import { STRATEGY_LABEL } from "@/lib/attendant/behavior/strategies";
 
 export function ConversationList({ items }: { items: ConversationListItem[] }) {
   const pathname = usePathname();
@@ -84,6 +86,7 @@ function NewConversationDialog({ onClose }: { onClose: () => void }) {
   const router = useRouter();
   const [name, setName] = useState("");
   const [origin, setOrigin] = useState("desconhecida");
+  const [strategy, setStrategy] = useState<SalesStrategy>("padrao");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ref = useRef<HTMLDialogElement>(null);
@@ -98,7 +101,7 @@ function NewConversationDialog({ onClose }: { onClose: () => void }) {
     const res = await fetch("/api/conversations", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: name || undefined, simulatedOrigin: origin }),
+      body: JSON.stringify({ name: name || undefined, simulatedOrigin: origin, strategy }),
     });
     if (!res.ok) {
       setError("Não foi possível criar a conversa.");
@@ -152,6 +155,22 @@ function NewConversationDialog({ onClose }: { onClose: () => void }) {
           <option value="anuncio_facebook">Clicou em anúncio do Facebook</option>
           <option value="link_site">Clicou no link do site / Google</option>
         </select>
+        <label className="mb-1 mt-4 block text-sm font-medium text-zinc-700" htmlFor="nc-strategy">
+          Estratégia comercial
+        </label>
+        <select
+          id="nc-strategy"
+          value={strategy}
+          onChange={(e) => setStrategy(e.target.value as SalesStrategy)}
+          className="w-full rounded-xl border border-zinc-300 bg-white px-3 py-2.5 text-base outline-none focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10"
+        >
+          {(Object.keys(STRATEGY_LABEL) as SalesStrategy[]).map((k) => (
+            <option key={k} value={k}>
+              {STRATEGY_LABEL[k].label}
+            </option>
+          ))}
+        </select>
+        <p className="mt-1 text-xs text-zinc-500">{STRATEGY_LABEL[strategy].hint} A e B existem só no laboratório.</p>
         {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
         <button
           type="submit"

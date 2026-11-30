@@ -4,17 +4,19 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { CheckCircle2, History, Lock, Sparkles, Trash2, Undo2 } from "lucide-react";
 import clsx from "clsx";
-import type { BehaviorProposal, ResponseFeedback } from "@/db/schema";
+import type { BehaviorProposal, PriceItem, ResponseFeedback } from "@/db/schema";
+import { PriceTable } from "./price-table";
 import type { SectionContent } from "@/lib/attendant/behavior/sections";
 import { formatDateTime } from "@/lib/format";
 
-type Tab = "secoes" | "correcoes" | "protegidas";
+type Tab = "secoes" | "valores" | "correcoes" | "protegidas";
 
 export function BehaviorView(props: {
   sections: SectionContent[];
   feedback: ResponseFeedback[];
   proposals: BehaviorProposal[];
   protectedRules: string;
+  prices: PriceItem[];
 }) {
   const [tab, setTab] = useState<Tab>("secoes");
   const newCount = props.feedback.filter((f) => f.status === "nova").length;
@@ -30,6 +32,7 @@ export function BehaviorView(props: {
           {(
             [
               ["secoes", "Instruções"],
+              ["valores", "Tabela de valores"],
               ["correcoes", `Correções${newCount ? ` (${newCount})` : ""}`],
               ["protegidas", "Regras protegidas"],
             ] as [Tab, string][]
@@ -49,6 +52,7 @@ export function BehaviorView(props: {
           ))}
         </div>
         {tab === "secoes" && <Sections sections={props.sections} />}
+        {tab === "valores" && <PriceTable items={props.prices} />}
         {tab === "correcoes" && <Corrections feedback={props.feedback} proposals={props.proposals} sections={props.sections} />}
         {tab === "protegidas" && (
           <section className="mt-5 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-zinc-200">

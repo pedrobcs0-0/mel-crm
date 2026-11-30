@@ -1,20 +1,29 @@
-import type { AppointmentRequest, Contact, CrmEvent } from "@/db/schema";
+import type { AppointmentRequest, Contact, CrmEvent, PriceDisclosure, PriceItem, SalesStrategy } from "@/db/schema";
+import { brl, buildPriceSection } from "../comercial/catalogo";
 import { ORIGIN_LABEL } from "../format";
 import { OUTPUT_CONTRACT, PROTECTED_RULES } from "./behavior/protected";
 import type { SectionContent } from "./behavior/sections";
+import { strategyOverlay } from "./behavior/strategies";
 
 /**
  * Parte estática do prompt (identidade, comunicação, estratégia, base, regras).
  * Fica no início e igual entre turnos para aproveitar o cache de prompt da OpenAI.
  */
-export function buildSystemPrompt(sections: Pick<SectionContent, "key" | "title" | "content">[]): string {
+export function buildSystemPrompt(
+  sections: Pick<SectionContent, "key" | "title" | "content">[],
+  prices: PriceItem[] = [],
+  strategy: SalesStrategy = "padrao",
+): string {
   const body = sections.map((s) => `## ${s.title}\n${s.content.trim()}`).join("\n\n");
+  const overlay = strategyOverlay(strategy);
   return `Você atende pacientes pelo WhatsApp em nome do consultório odontológico da Dra. Mel.
 
 ${PROTECTED_RULES}
 
 ${body}
 
+${buildPriceSection(prices)}
+${overlay ? `\n${overlay}\n` : ""}
 ${OUTPUT_CONTRACT}`;
 }
 
@@ -24,6 +33,8 @@ export function buildContextMessage(input: {
   requests: AppointmentRequest[];
   events: CrmEvent[];
   isFirstReply: boolean;
+  disclosures?: PriceDisclosure[];
+  prices?: PriceItem[];
   now?: Date;
 }): string {
   const now = input.now ?? new Date();
@@ -47,6 +58,14 @@ export function buildContextMessage(input: {
   if (open.length)
     lines.push(
       `Solicitações de agendamento já registradas e aguardando a equipe: ${open.map((r) => `${r.procedure} (${r.preferredPeriod})`).join("; ")}. Não registre de novo a mesma solicitação.`,
+    );
+  const disclosed = input.disclosures ?? [];
+  const nameOf = (k: string) => input.prices?.find((p) => p.key === k)?.name ?? k;
+  if (disclosed.length)
+    lines.push(`Valores já informados nesta conversa (não repita sem necessidade): ${disclosed.map((d) => `${nameOf(d.itemKey)} ${brl(d.amountBrl)}`).join("; ")}.`);
+  if (!disclosed.some((d) => d.itemKey === "primeira_consulta"))
+    lines.push(
+      "O valor da primeira consulta ainda não foi informado. Não o mencione por iniciativa própria; informe quando a pessoa perguntar ou na resposta em que registrar o pedido de primeira consulta (em urgência, só se perguntarem).",
     );
   if (input.events.length)
     lines.push(`Registros comerciais anteriores: ${input.events.map((e) => `${e.type} ${e.category ?? ""}: ${e.description}`).join("; ")}.`);
